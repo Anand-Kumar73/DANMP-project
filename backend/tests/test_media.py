@@ -5,11 +5,21 @@ import io
 
 
 def test_FILE01_blocked_mime_type(client, auth_headers):
-    """FILE-01: Upload .exe renamed as .pdf — blocked by MIME check → 422."""
+    """FILE-01: Upload .exe renamed as .pdf — blocked by MIME & magic-byte check → 422."""
     # Simulate executable content with wrong extension
     fake_exe = b"MZ\x90\x00\x03\x00\x00\x00"  # EXE magic bytes
     r = client.post("/api/v1/files",
         files={"file": ("malware.pdf", io.BytesIO(fake_exe), "application/x-msdownload")},
+        headers=auth_headers,
+    )
+    assert r.status_code == 422
+
+
+def test_FILE01_blocked_spoofed_pdf_magic_bytes(client, auth_headers):
+    """FILE-01: .exe bytes claiming Content-Type application/pdf must also be blocked → 422."""
+    fake_exe = b"MZ\x90\x00\x03\x00\x00\x00"
+    r = client.post("/api/v1/files",
+        files={"file": ("malware.pdf", io.BytesIO(fake_exe), "application/pdf")},
         headers=auth_headers,
     )
     assert r.status_code == 422
