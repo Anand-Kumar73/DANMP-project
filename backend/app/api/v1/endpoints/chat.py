@@ -1,16 +1,70 @@
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect, Query
 from sqlalchemy.orm import Session
 from uuid import UUID
+import asyncio
 import json
+import logging
 
 from app.api.deps import get_db, get_current_user
 from app.core.security import decode_access_token
+from app.infrastructure.cache.pubsub import get_chat_channel, publish_message, subscribe_channel
 from app.models.user import User
 from app.repositories import chat_repo, notification_repo
 from app.models.notification import NotificationType
 from app.schemas.chat import ConversationCreate, ConversationResponse, MessageResponse, MessageListResponse
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/conversations", tags=["Chat"])
+
+
+class ConnectionManager:
+    """Tracks live WebSocket connections per conversation and fans out messages."""
+
+    def __init__(self) -> None:
+        self._rooms: dict[str, dict[WebSocket, str]] = {}
+        self._pubsub_tasks: dict[str, asyncio.Task] = {}
+
+    async def connect(self, conversation_id: str, websocket: WebSocket, user_id: str) -> None:
+        await websocket.accept()
+        room = self._rooms.setdefault(conversation_id, {})
+        room[websocket] = user_id
+        if conversation_id not in self._pubsub_tasks:
+            channel = get_chat_channel(conversation_id)
+            self._pubsub_tasks[conversation_id] = asyncio.create_task(
+                subscribe_channel(channel, lambda payload: self.broadcast(conversation_id, payload))
+            )
+
+    def disconnect(self, conversation_id: str, websocket: WebSocket) -> None:
+        room = self._rooms.get(conversation_id)
+        if not room:
+            return
+        room.pop(websocket, None)
+        if not room:
+            self._rooms.pop(conversation_id, None)
+            task = self._pubsub_tasks.pop(conversation_id, None)
+            if task and not task.done():
+                task.cancel()
+
+    def get_online_user_ids(self, conversation_id: str) -> set[str]:
+        return set(self._rooms.get(conversation_id, {}).values())
+
+    async def broadcast(self, conversation_id: str, payload: dict) -> None:
+        room = self._rooms.get(conversation_id, {})
+        if not room:
+            return
+        encoded = json.dumps(payload)
+        stale: list[WebSocket] = []
+        for ws in list(room.keys()):
+            try:
+                await ws.send_text(encoded)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            self.disconnect(conversation_id, ws)
+
+
+manager = ConnectionManager()
 
 
 # ── REST endpoints ────────────────────────────────────────────────────────────
@@ -94,12 +148,16 @@ async def websocket_chat(
     from app.infrastructure.database import SessionLocal
 
     db: Session = SessionLocal()
+    convo_key = str(conversation_id)
     try:
         if not chat_repo.is_member(db, conversation_id, UUID(user_id)):
             await websocket.close(code=1008)
             return
 
-        await websocket.accept()
+        sender = db.query(User).filter(User.id == UUID(user_id)).first()
+        sender_name = sender.name if sender else "Member"
+
+        await manager.connect(convo_key, websocket, user_id)
 
         while True:
             try:
@@ -112,30 +170,38 @@ async def websocket_chat(
                 # Persist message first
                 msg = chat_repo.save_message(db, conversation_id, UUID(user_id), content)
 
-                # Broadcast to sender (echo)
-                response = {
+                payload = {
                     "id": str(msg.id),
-                    "conversation_id": str(conversation_id),
+                    "conversation_id": convo_key,
                     "sender_id": user_id,
+                    "sender_name": sender_name,
                     "content": content,
                     "created_at": msg.created_at.isoformat(),
                 }
-                await websocket.send_text(json.dumps(response))
 
-                # Create in-app notification for offline members
-                offline_members = chat_repo.get_offline_members(db, conversation_id, UUID(user_id))
-                for member_id in offline_members:
-                    notification_repo.create_notification(
-                        db, member_id,
-                        NotificationType.NEW_MESSAGE,
-                        "New message",
-                        content[:100],
-                        route=f"/chat/{conversation_id}",
-                    )
+                # Publish via Redis Pub/Sub for multi-worker fan-out; fallback to local broadcast
+                published = publish_message(get_chat_channel(convo_key), payload)
+                if not published:
+                    await manager.broadcast(convo_key, payload)
+
+                # Create in-app notification only for members who are currently offline
+                online_ids = manager.get_online_user_ids(convo_key)
+                other_members = chat_repo.get_offline_members(db, conversation_id, UUID(user_id))
+                for member_id in other_members:
+                    if str(member_id) not in online_ids:
+                        notification_repo.create_notification(
+                            db, member_id,
+                            NotificationType.NEW_MESSAGE,
+                            "New message",
+                            content[:100],
+                            route=f"/chat/{conversation_id}",
+                        )
 
             except WebSocketDisconnect:
                 break
-            except Exception:
+            except Exception as e:
+                logger.warning("WebSocket loop error in %s: %s", convo_key, e)
                 break
     finally:
+        manager.disconnect(convo_key, websocket)
         db.close()
