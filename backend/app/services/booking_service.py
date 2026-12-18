@@ -17,8 +17,8 @@ from app.schemas.booking import BookingCreate
 # Valid state transitions (Domain State Machine)
 VALID_TRANSITIONS: dict[BookingStatus, list[BookingStatus]] = {
     BookingStatus.REQUESTED:    [BookingStatus.CONFIRMED, BookingStatus.CANCELLED],
-    BookingStatus.CONFIRMED:    [BookingStatus.IN_PROGRESS, BookingStatus.CANCELLED],
-    BookingStatus.IN_PROGRESS:  [BookingStatus.COMPLETED, BookingStatus.DISPUTED],
+    BookingStatus.CONFIRMED:    [BookingStatus.IN_PROGRESS, BookingStatus.COMPLETED, BookingStatus.CANCELLED],
+    BookingStatus.IN_PROGRESS:  [BookingStatus.COMPLETED, BookingStatus.DISPUTED, BookingStatus.CANCELLED],
     BookingStatus.COMPLETED:    [],
     BookingStatus.CANCELLED:    [],
     BookingStatus.DISPUTED:     [BookingStatus.COMPLETED, BookingStatus.CANCELLED],
@@ -33,7 +33,7 @@ def _assert_transition(current: BookingStatus, target: BookingStatus) -> None:
         )
 
 
-def create_booking(db: Session, user_id: UUID, payload: BookingCreate) -> dict:
+def create_booking(db: Session, user_id: UUID, payload: BookingCreate):
     # Idempotency check — return existing booking without creating duplicate
     if payload.idempotency_key:
         existing = booking_repo.get_booking_by_idempotency_key(db, payload.idempotency_key)
@@ -51,8 +51,6 @@ def create_booking(db: Session, user_id: UUID, payload: BookingCreate) -> dict:
     if booking_repo.check_slot_overlap(db, payload.catalog_item_id, payload.slot_start, payload.slot_end):
         raise HTTPException(status_code=409, detail="This time slot is already booked")
 
-    # Calculate total
-    duration_hours = (payload.slot_end - payload.slot_start).total_seconds() / 3600
     total_amount = Decimal(str(item.unit_price))
 
     # Check wallet balance
@@ -63,7 +61,7 @@ def create_booking(db: Session, user_id: UUID, payload: BookingCreate) -> dict:
             detail="Insufficient wallet balance",
         )
 
-    # Create booking
+    # Create booking + hold escrow atomically in a single transaction
     booking_data = {
         "user_id": user_id,
         "provider_id": item.provider_id,
@@ -75,11 +73,17 @@ def create_booking(db: Session, user_id: UUID, payload: BookingCreate) -> dict:
         "notes": payload.notes,
         "idempotency_key": payload.idempotency_key,
     }
-    booking = booking_repo.create_booking(db, booking_data)
-
-    # Hold funds in escrow
-    wallet_repo.hold_funds(db, user_id, booking.id, total_amount)
-    db.commit()
+    try:
+        booking = booking_repo.create_booking(db, booking_data, commit=False)
+        wallet_repo.hold_funds(db, user_id, booking.id, total_amount)
+        db.commit()
+        db.refresh(booking)
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
     return booking
 
 
@@ -91,13 +95,22 @@ def confirm_booking(db: Session, booking_id: UUID, provider_id: UUID):
         raise HTTPException(status_code=403, detail="Not your booking to confirm")
     _assert_transition(booking.status, BookingStatus.CONFIRMED)
     result = booking_repo.update_booking_status(db, booking, BookingStatus.CONFIRMED)
-    db.commit()
 
     # Notify user
     from app.services.notification_service import notify
     notify(db, booking.user_id, NotificationType.BOOKING_CONFIRMED,
-           "Booking Confirmed!", f"Your booking has been confirmed.", "/bookings")
+           "Booking Confirmed!", "Your booking has been confirmed.", "/bookings")
     return result
+
+
+def start_booking(db: Session, booking_id: UUID, provider_id: UUID):
+    booking = booking_repo.get_booking_by_id(db, booking_id)
+    if not booking:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    if str(booking.provider_id) != str(provider_id):
+        raise HTTPException(status_code=403, detail="Not your booking to start")
+    _assert_transition(booking.status, BookingStatus.IN_PROGRESS)
+    return booking_repo.update_booking_status(db, booking, BookingStatus.IN_PROGRESS)
 
 
 def complete_booking(db: Session, booking_id: UUID, provider_id: UUID):
@@ -109,10 +122,15 @@ def complete_booking(db: Session, booking_id: UUID, provider_id: UUID):
 
     _assert_transition(booking.status, BookingStatus.COMPLETED)
 
-    # Settle escrow — atomic double-entry
-    wallet_repo.settle_booking(db, booking.id, booking.user_id, booking.provider_id, booking.total_amount)
-    result = booking_repo.update_booking_status(db, booking, BookingStatus.COMPLETED)
-    db.commit()
+    # Settle escrow + update status atomically in one transaction
+    try:
+        wallet_repo.settle_booking(db, booking.id, booking.user_id, booking.provider_id, booking.total_amount)
+        result = booking_repo.update_booking_status(db, booking, BookingStatus.COMPLETED, commit=False)
+        db.commit()
+        db.refresh(result)
+    except Exception:
+        db.rollback()
+        raise
 
     # Notify both parties
     from app.services.notification_service import notify
@@ -135,21 +153,26 @@ def cancel_booking(db: Session, booking_id: UUID, requesting_user_id: UUID):
 
     _assert_transition(booking.status, BookingStatus.CANCELLED)
 
-    # Refund escrow back to available balance if it was held
-    if booking.status in (BookingStatus.REQUESTED, BookingStatus.CONFIRMED):
-        wallet = wallet_repo.get_wallet(db, booking.user_id)
-        if wallet:
-            wallet.escrow_balance -= booking.total_amount
-            wallet.available_balance += booking.total_amount
-            from app.models.wallet import LedgerEntry, EntryType
-            db.add(LedgerEntry(
-                wallet_id=wallet.id,
-                booking_id=booking.id,
-                entry_type=EntryType.REFUND,
-                amount=booking.total_amount,
-                description=f"Refund for cancelled booking {booking.id}",
-            ))
+    try:
+        # Refund escrow back to available balance if it was held
+        if booking.status in (BookingStatus.REQUESTED, BookingStatus.CONFIRMED, BookingStatus.IN_PROGRESS):
+            wallet = wallet_repo.get_wallet(db, booking.user_id)
+            if wallet:
+                wallet.escrow_balance -= booking.total_amount
+                wallet.available_balance += booking.total_amount
+                from app.models.wallet import LedgerEntry, EntryType
+                db.add(LedgerEntry(
+                    wallet_id=wallet.id,
+                    booking_id=booking.id,
+                    entry_type=EntryType.REFUND,
+                    amount=booking.total_amount,
+                    description=f"Refund for cancelled booking {booking.id}",
+                ))
 
-    result = booking_repo.update_booking_status(db, booking, BookingStatus.CANCELLED)
-    db.commit()
+        result = booking_repo.update_booking_status(db, booking, BookingStatus.CANCELLED, commit=False)
+        db.commit()
+        db.refresh(result)
+    except Exception:
+        db.rollback()
+        raise
     return result

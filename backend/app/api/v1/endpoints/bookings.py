@@ -52,6 +52,17 @@ def confirm_booking(
     return _to_response(booking)
 
 
+@router.patch("/{booking_id}/start", response_model=BookingResponse)
+def start_booking(
+    booking_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Transitions a confirmed booking to IN_PROGRESS."""
+    booking = booking_service.start_booking(db, booking_id, current_user.id)
+    return _to_response(booking)
+
+
 @router.patch("/{booking_id}/complete", response_model=BookingResponse)
 def complete_booking(
     booking_id: UUID,

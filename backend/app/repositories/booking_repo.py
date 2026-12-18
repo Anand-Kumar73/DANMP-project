@@ -17,12 +17,16 @@ def check_slot_overlap(
     exclude_booking_id: Optional[UUID] = None,
 ) -> bool:
     """
-    Returns True if any CONFIRMED/IN_PROGRESS booking overlaps the requested slot.
+    Returns True if any active booking (REQUESTED/CONFIRMED/IN_PROGRESS) overlaps the requested slot.
     Uses SELECT FOR UPDATE to prevent concurrent double-booking.
     """
     query = db.query(Booking).filter(
         Booking.catalog_item_id == catalog_item_id,
-        Booking.status.in_([BookingStatus.CONFIRMED, BookingStatus.IN_PROGRESS]),
+        Booking.status.in_([
+            BookingStatus.REQUESTED,
+            BookingStatus.CONFIRMED,
+            BookingStatus.IN_PROGRESS,
+        ]),
         or_(
             and_(Booking.slot_start < slot_end, Booking.slot_end > slot_start),
         ),
@@ -38,11 +42,14 @@ def get_booking_by_idempotency_key(db: Session, key: str) -> Booking | None:
     return db.query(Booking).filter(Booking.idempotency_key == key).first()
 
 
-def create_booking(db: Session, data: dict) -> Booking:
+def create_booking(db: Session, data: dict, commit: bool = True) -> Booking:
     booking = Booking(**data)
     db.add(booking)
-    db.commit()
-    db.refresh(booking)
+    if commit:
+        db.commit()
+        db.refresh(booking)
+    else:
+        db.flush()
     return booking
 
 
@@ -95,8 +102,13 @@ def get_booking_by_id(db: Session, booking_id: UUID) -> Booking | None:
     return db.query(Booking).filter(Booking.id == booking_id).first()
 
 
-def update_booking_status(db: Session, booking: Booking, new_status: BookingStatus) -> Booking:
+def update_booking_status(
+    db: Session, booking: Booking, new_status: BookingStatus, commit: bool = True
+) -> Booking:
     booking.status = new_status
-    db.commit()
-    db.refresh(booking)
+    if commit:
+        db.commit()
+        db.refresh(booking)
+    else:
+        db.flush()
     return booking
